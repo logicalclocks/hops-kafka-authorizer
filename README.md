@@ -29,8 +29,9 @@ new jar breaks that build until two files there are updated in the same change**
 Then bump `cluster.kafka.image.tag` in `charts/kafka/values.yaml` in `hopsworks-helm`
 to the new `-h<n>`.
 
-The jar is reproducible (`project.build.outputTimestamp` in the pom), so republishing the
-same commit leaves the checksum unchanged and a local `mvn clean package` of a commit gives
-the sum its publish will have. The pin still has to move whenever the source changes. The
-real fix is publishing immutable releases rather than SNAPSHOTs; until then it is moved by
-hand.
+The jar is reproducible (`project.build.outputTimestamp` and a pinned `maven-jar-plugin` in
+the pom), so republishing the same commit leaves the checksum unchanged. A local
+`mvn clean package` of a commit gives the sum its publish will have only when it runs in the
+image the `Jenkinsfile` builds in: the compiled classes and the manifest depend on the JDK.
+The pin still has to move whenever the source changes. The real fix is publishing immutable
+releases rather than SNAPSHOTs; until then it is moved by hand.

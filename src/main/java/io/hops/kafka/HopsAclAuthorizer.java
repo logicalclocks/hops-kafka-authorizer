@@ -1,5 +1,6 @@
 package io.hops.kafka;
 
+import com.google.common.base.Ticker;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -104,8 +105,15 @@ public class HopsAclAuthorizer implements Authorizer {
 
     long expireDuration = Long.parseLong(String.valueOf(configs.get(Consts.DATABASE_ACL_POLLING_FREQUENCY_MS)));
     long cacheMaxSize = Long.parseLong(String.valueOf(configs.get(Consts.CACHE_MAX_SIZE)));
+    buildCaches(expireDuration, cacheMaxSize, Ticker.systemTicker());
+  }
+
+  void buildCaches(long expireDuration, long cacheMaxSize, Ticker ticker) {
     topicProject = CacheBuilder.newBuilder()
         .maximumSize(cacheMaxSize)
+        // Deliberate, see FSTORE-2184.
+        .expireAfterWrite(expireDuration, TimeUnit.MILLISECONDS)
+        .ticker(ticker)
         .build(new CacheLoader<String, Integer>() {
           @Override
           public Integer load(String topicName) throws SQLException {
@@ -115,6 +123,7 @@ public class HopsAclAuthorizer implements Authorizer {
         });
     userProject = CacheBuilder.newBuilder()
         .expireAfterWrite(expireDuration, TimeUnit.MILLISECONDS)
+        .ticker(ticker)
         .build(new CacheLoader<String, Pair<Integer, String>>() {
           @Override
           public Pair<Integer, String> load(String principalName) throws SQLException {
@@ -128,6 +137,7 @@ public class HopsAclAuthorizer implements Authorizer {
         });
     projectShare = CacheBuilder.newBuilder()
         .expireAfterWrite(expireDuration, TimeUnit.MILLISECONDS)
+        .ticker(ticker)
         .build(new CacheLoader<Pair<Integer, Integer>, String>() {
           @Override
           public String load(Pair<Integer, Integer> pair) throws SQLException {
