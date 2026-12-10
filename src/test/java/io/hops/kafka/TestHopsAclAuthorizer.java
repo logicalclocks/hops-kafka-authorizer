@@ -1,5 +1,6 @@
 package io.hops.kafka;
 
+import com.google.common.base.Ticker;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import org.apache.kafka.common.acl.AclOperation;
@@ -25,6 +26,7 @@ import java.sql.SQLTransientConnectionException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -164,6 +166,73 @@ public class TestHopsAclAuthorizer {
     Assertions.assertEquals(AuthorizationResult.ALLOWED, second);
     Mockito.verify(topicProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(1)).get(anyString());
+  }
+
+  @Test
+  public void testTopicProjectReloadedAfterPollingInterval() throws SQLException {
+    // Arrange
+    ManualTicker ticker = new ManualTicker();
+    HopsAclAuthorizer authorizer = authorizerWithRealCaches(ticker);
+    Mockito.when(dbConnection.getTopicProject("p1_onlinefs")).thenReturn(142, 143);
+    Mockito.when(dbConnection.getProjectRole("p1", "user"))
+        .thenReturn(new Pair<>(142, Consts.DATA_OWNER), new Pair<>(143, Consts.DATA_OWNER));
+
+    Action action = buildAction("write", "TOPIC", "p1_onlinefs");
+
+    // Act + Assert: within the interval both lookups are served from the cache
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p1__user", action));
+    ticker.advanceMs(5000L);
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p1__user", action));
+    Mockito.verify(dbConnection, Mockito.times(1)).getTopicProject("p1_onlinefs");
+
+    // Act + Assert: past the interval both are read again, and now resolve to project 143
+    ticker.advanceMs(5001L);
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p1__user", action));
+    Mockito.verify(dbConnection, Mockito.times(2)).getTopicProject("p1_onlinefs");
+    Mockito.verify(dbConnection, Mockito.never()).getSharedProject(Mockito.anyInt(), Mockito.anyInt());
+  }
+
+  @Test
+  public void testTopicProjectChangeAppliesAfterPollingInterval() throws SQLException {
+    // Arrange
+    ManualTicker ticker = new ManualTicker();
+    HopsAclAuthorizer authorizer = authorizerWithRealCaches(ticker);
+    Mockito.when(dbConnection.getTopicProject("topic1")).thenReturn(142, 143);
+    Mockito.when(dbConnection.getProjectRole("p1", "user")).thenReturn(new Pair<>(142, Consts.DATA_OWNER));
+    Mockito.when(dbConnection.getProjectRole("p2", "user")).thenReturn(new Pair<>(143, Consts.DATA_OWNER));
+
+    Action write = buildAction("write", "TOPIC", "topic1");
+    Action read = buildAction("read", "TOPIC", "topic1");
+
+    // Act + Assert
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p1__user", write));
+    ticker.advanceMs(10001L);
+    Assertions.assertEquals(AuthorizationResult.DENIED, authorizer.authorize("p1__user", write));
+    Assertions.assertEquals(AuthorizationResult.DENIED, authorizer.authorize("p1__user", read));
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p2__user", write));
+  }
+
+  @Test
+  public void testEmptyTopicLookupAppliesAfterPollingInterval() throws SQLException {
+    // Arrange
+    ManualTicker ticker = new ManualTicker();
+    HopsAclAuthorizer authorizer = authorizerWithRealCaches(ticker);
+    Mockito.when(dbConnection.getTopicProject("topic1")).thenReturn(142, (Integer) null);
+    Mockito.when(dbConnection.getProjectRole("p1", "user")).thenReturn(new Pair<>(142, Consts.DATA_OWNER));
+
+    Action read = buildAction("read", "TOPIC", "topic1");
+
+    // Act + Assert
+    Assertions.assertEquals(AuthorizationResult.ALLOWED, authorizer.authorize("p1__user", read));
+    ticker.advanceMs(10001L);
+    Assertions.assertEquals(AuthorizationResult.DENIED, authorizer.authorize("p1__user", read));
+  }
+
+  // The caches configure() builds, over the mocked database, expiring after 10 s of the given clock
+  private HopsAclAuthorizer authorizerWithRealCaches(ManualTicker ticker) {
+    HopsAclAuthorizer authorizer = new HopsAclAuthorizer(null, null, null, dbConnection);
+    authorizer.buildCaches(10000L, 100L, ticker);
+    return authorizer;
   }
 
   @Test
@@ -346,6 +415,19 @@ public class TestHopsAclAuthorizer {
         null,
         null,
         false);
+  }
+
+  private static class ManualTicker extends Ticker {
+    private long nanos;
+
+    @Override
+    public long read() {
+      return nanos;
+    }
+
+    void advanceMs(long ms) {
+      nanos += TimeUnit.MILLISECONDS.toNanos(ms);
+    }
   }
 
   private Action buildAction(String operationName, String resourceName, String topicName) {
