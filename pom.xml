@@ -113,6 +113,16 @@
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <!--
+          Pinned: project.build.outputTimestamp needs 3.2.0 or newer. Unpinned, the
+          version comes from the Maven install, and older ones stamp every entry with
+          the build time.
+        -->
+        <version>3.4.1</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
         <!--
           3.x required: 2.4.3 bundles an ASM that cannot parse Java 17 class files, so
