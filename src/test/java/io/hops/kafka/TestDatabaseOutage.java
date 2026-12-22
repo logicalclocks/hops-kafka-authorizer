@@ -1,5 +1,7 @@
 package io.hops.kafka;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import org.apache.kafka.common.acl.AclOperation;
 import org.apache.kafka.common.errors.LeaderNotAvailableException;
 import org.apache.kafka.common.resource.PatternType;
@@ -19,10 +21,12 @@ import org.testcontainers.mysql.MySQLContainer;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 
 // The authorizer against a real MySQL that freezes, comes back, or fails for one user's lookup only.
 // In a thread of its own: a read that has no timeout cannot be interrupted, and has to fail the test.
@@ -44,7 +48,8 @@ public class TestDatabaseOutage {
     execute("CREATE TABLE project (id INT PRIMARY KEY, projectname VARCHAR(100), backing_name VARCHAR(100))",
         "CREATE TABLE users (email VARCHAR(150) PRIMARY KEY, username VARCHAR(10))",
         "CREATE TABLE project_team (project_id INT, team_member VARCHAR(150), team_role VARCHAR(32))",
-        "CREATE TABLE project_topics (topic_name VARCHAR(255), project_id INT)",
+        "CREATE TABLE project_topics (topic_name VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_general_cs, "
+            + "project_id INT)",
         "INSERT INTO project VALUES (1, 'sales', 'sales'), (2, 'other', 'other')",
         "INSERT INTO users VALUES ('a@example.com', 'alice'), ('b@example.com', 'bob')",
         "INSERT INTO project_team VALUES (1, 'a@example.com', 'Data owner'), (2, 'b@example.com', 'Data owner')",
@@ -136,6 +141,81 @@ public class TestDatabaseOutage {
     } finally {
       dbConnection.close();
     }
+  }
+
+  @Test
+  public void testProbeSurvivesAnError() throws InterruptedException {
+    AtomicInteger calls = new AtomicInteger();
+    HikariDataSource datasource = new HikariDataSource(poolConfig()) {
+      @Override
+      public Connection getConnection() throws SQLException {
+        // The lookup finds no connection, then its probe runs out of memory, then the database answers.
+        switch (calls.incrementAndGet()) {
+          case 1:
+            throw new SQLTransientConnectionException("Connection is not available");
+          case 2:
+            throw new OutOfMemoryError("Cannot reserve direct buffer memory");
+          default:
+            return super.getConnection();
+        }
+      }
+    };
+    DbConnection dbConnection = new DbConnection(datasource);
+    try {
+      assertComesBack(dbConnection);
+    } finally {
+      dbConnection.close();
+    }
+  }
+
+  @Test
+  public void testProbeThreadThatCannotStart() throws InterruptedException {
+    AtomicInteger calls = new AtomicInteger();
+    HikariDataSource datasource = new HikariDataSource(poolConfig()) {
+      @Override
+      public Connection getConnection() throws SQLException {
+        if (calls.incrementAndGet() == 1) {
+          throw new SQLTransientConnectionException("Connection is not available");
+        }
+        return super.getConnection();
+      }
+    };
+    DbConnection dbConnection = new DbConnection(datasource);
+    AtomicInteger threads = new AtomicInteger();
+    dbConnection.prober.setThreadFactory(runnable -> {
+      if (threads.incrementAndGet() <= 5) {
+        throw new OutOfMemoryError("unable to create native thread");
+      }
+      return new Thread(runnable);
+    });
+    try {
+      assertComesBack(dbConnection);
+      Assertions.assertEquals(6, threads.get());
+      // The probes that never ran are not kept. A lookup may start a second one while the first one ends.
+      Assertions.assertTrue(dbConnection.prober.getTaskCount() <= 2, "probes are queued");
+    } finally {
+      dbConnection.close();
+    }
+  }
+
+  private static void assertComesBack(DbConnection dbConnection) throws InterruptedException {
+    Assertions.assertThrows(SQLTransientConnectionException.class,
+        () -> dbConnection.getTopicProject("sales_onlinefs"));
+    await(() -> !isAway(dbConnection), "the lookups did not come back");
+  }
+
+  private static HikariConfig poolConfig() {
+    HikariConfig config = new HikariConfig();
+    config.setJdbcUrl(mysql.getJdbcUrl());
+    config.setUsername(mysql.getUsername());
+    config.setPassword(mysql.getPassword());
+    return config;
+  }
+
+  @Test
+  public void testTopicNameOutsideTheColumnsCharacterSet() {
+    Assertions.assertEquals(AuthorizationResult.DENIED, authorizer.authorize(OWNER, new Action(AclOperation.WRITE,
+        new ResourcePattern(ResourceType.TOPIC, "sales_\u4e2d", PatternType.LITERAL), 1, true, true)));
   }
 
   private static boolean isAway(DbConnection dbConnection) throws SQLException {

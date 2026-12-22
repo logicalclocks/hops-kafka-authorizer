@@ -8,8 +8,10 @@ import org.apache.kafka.common.Endpoint;
 import org.apache.kafka.common.acl.AclBinding;
 import org.apache.kafka.common.acl.AclBindingFilter;
 import org.apache.kafka.common.acl.AclOperation;
+import org.apache.kafka.common.errors.CoordinatorLoadInProgressException;
 import org.apache.kafka.common.errors.CoordinatorNotAvailableException;
 import org.apache.kafka.common.errors.LeaderNotAvailableException;
+import org.apache.kafka.common.internals.Topic;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.resource.ResourceType;
 import org.apache.kafka.common.security.auth.KafkaPrincipal;
@@ -48,9 +50,9 @@ import org.slf4j.LoggerFactory;
 public class HopsAclAuthorizer implements Authorizer {
   
   private static final Logger LOGGER = LoggerFactory.getLogger("kafka.authorizer.logger");
-  // Requests that clients send to a group or transaction coordinator. See authorize().
-  private static final Set<Short> COORDINATOR_REQUESTS = Set.of(ApiKeys.OFFSET_COMMIT.id, ApiKeys.OFFSET_FETCH.id,
-      ApiKeys.CONSUMER_GROUP_HEARTBEAT.id, ApiKeys.ADD_PARTITIONS_TO_TXN.id);
+  // Requests that clients send again on COORDINATOR_NOT_AVAILABLE. See authorize().
+  private static final Set<Short> COORDINATOR_REQUESTS = Set.of(ApiKeys.OFFSET_COMMIT.id, ApiKeys.OFFSET_DELETE.id,
+      ApiKeys.CONSUMER_GROUP_HEARTBEAT.id);
   //List of users that will be treated as superusers and will have access to
   //all the resources for all actions from all posts, defaults to no superusers.
   private Set<KafkaPrincipal> superUsers = new HashSet<>();
@@ -195,6 +197,10 @@ public class HopsAclAuthorizer implements Authorizer {
           .collect(Collectors.toList());
     } catch (LeaderNotAvailableException e) {
       // Clients try LEADER_NOT_AVAILABLE again on every request but these, where they expect the coordinator's.
+      // On COORDINATOR_NOT_AVAILABLE librdkafka looks the coordinator up and never asks for the offsets again.
+      if (requestContext.requestType() == ApiKeys.OFFSET_FETCH.id) {
+        throw new CoordinatorLoadInProgressException(e.getMessage());
+      }
       if (COORDINATOR_REQUESTS.contains((short) requestContext.requestType())) {
         throw new CoordinatorNotAvailableException(e.getMessage());
       }
@@ -221,6 +227,10 @@ public class HopsAclAuthorizer implements Authorizer {
       case TOPIC:
         if ("__consumer_offsets".equals(resourceName)) {
           return consumerOffsetsAccessAllowed ? AuthorizationResult.ALLOWED : AuthorizationResult.DENIED;
+        }
+        // No topic has such a name. Its lookup can fail on the column's character set, and never succeeds.
+        if (!Topic.isValid(resourceName)) {
+          return AuthorizationResult.DENIED;
         }
     
         return authorizeProjectUser(resourceName, principalName, operation);

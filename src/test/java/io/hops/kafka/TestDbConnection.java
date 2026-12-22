@@ -2,6 +2,7 @@ package io.hops.kafka;
 
 import com.zaxxer.hikari.HikariDataSource;
 import org.javatuples.Pair;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,11 +31,17 @@ public class TestDbConnection {
     preparedStatement = Mockito.mock(PreparedStatement.class);
     resultSet = Mockito.mock(ResultSet.class);
 
-    Mockito.when(datasource.getConnection()).thenReturn(connection);
+    Connection probeConnection = Mockito.mock(Connection.class, Mockito.RETURNS_DEEP_STUBS);
+    Mockito.when(datasource.getConnection()).thenReturn(connection, probeConnection);
     Mockito.when(connection.prepareStatement(anyString())).thenReturn(preparedStatement);
     Mockito.when(preparedStatement.executeQuery()).thenReturn(resultSet);
 
     dbConnection = new DbConnection(datasource);
+  }
+
+  @AfterEach
+  public void close() {
+    dbConnection.close();
   }
 
   @Test
@@ -87,7 +94,7 @@ public class TestDbConnection {
     Assertions.assertEquals(0, topicProjectId);
     // The failure also starts the probe, which takes a connection of its own.
     Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
-    Mockito.verify(connection, Mockito.atLeastOnce()).close();
+    Mockito.verify(connection, Mockito.times(1)).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }
@@ -145,7 +152,7 @@ public class TestDbConnection {
     Assertions.assertEquals("", pair.getValue1());
     // The failure also starts the probe, which takes a connection of its own.
     Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
-    Mockito.verify(connection, Mockito.atLeastOnce()).close();
+    Mockito.verify(connection, Mockito.times(1)).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }
@@ -200,7 +207,7 @@ public class TestDbConnection {
     Assertions.assertEquals("", permission);
     // The failure also starts the probe, which takes a connection of its own.
     Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
-    Mockito.verify(connection, Mockito.atLeastOnce()).close();
+    Mockito.verify(connection, Mockito.times(1)).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }

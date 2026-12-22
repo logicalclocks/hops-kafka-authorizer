@@ -49,7 +49,8 @@ public class DbConnection {
   // request threads. A lost connection, a timeout or a failed probe sets it, and only the probe clears it.
   private volatile boolean away;
   private final AtomicBoolean probing = new AtomicBoolean();
-  private final ScheduledThreadPoolExecutor prober = new ScheduledThreadPoolExecutor(1,
+  // Package-private for testing.
+  final ScheduledThreadPoolExecutor prober = new ScheduledThreadPoolExecutor(1,
       DbConnection::probeThread, new ThreadPoolExecutor.DiscardPolicy());
 
   /** The database is known to be away, and this lookup did not ask it. */
@@ -161,6 +162,8 @@ public class DbConnection {
 
   private Connection getConnection() throws SQLException {
     if (away) {
+      // One runs already, unless its thread could not start.
+      startProbe();
       throw new DatabaseAwayException();
     }
     try {
@@ -189,17 +192,30 @@ public class DbConnection {
 
   private void startProbe() {
     if (probing.compareAndSet(false, true)) {
-      prober.execute(this::probe);
+      scheduleProbe(0L);
+    }
+  }
+
+  // Only for the caller that holds `probing`, so that one probe at most is queued.
+  private void scheduleProbe(long delayMs) {
+    try {
+      prober.schedule(this::probe, delayMs, TimeUnit.MILLISECONDS);
+    } catch (Throwable e) {
+      // The thread could not start, and the executor keeps the task. The next lookup starts a new one.
+      prober.getQueue().clear();
+      probing.set(false);
+      LOGGER.error("Could not start the probe of the database", e);
     }
   }
 
   private void probe() {
     try (Connection connection = datasource.getConnection(); Statement statement = connection.createStatement()) {
       statement.executeQuery(SQL_PROBE).close();
-    } catch (Exception e) {
+    } catch (Throwable e) {
+      // An Error too: without a next probe, lookups would fail until the broker restarts.
       away = true;
+      scheduleProbe(PROBE_INTERVAL_MS);
       LOGGER.warn("The database does not answer: {}", e.toString());
-      prober.schedule(this::probe, PROBE_INTERVAL_MS, TimeUnit.MILLISECONDS);
       return;
     }
     // In this order: a lookup that fails in between starts a new probe, so `away` never stays set without one.
