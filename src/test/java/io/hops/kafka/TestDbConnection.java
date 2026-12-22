@@ -85,8 +85,9 @@ public class TestDbConnection {
 
     // Assert
     Assertions.assertEquals(0, topicProjectId);
-    Mockito.verify(datasource, Mockito.times(1)).getConnection();
-    Mockito.verify(connection, Mockito.times(1)).close();
+    // The failure also starts the probe, which takes a connection of its own.
+    Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
+    Mockito.verify(connection, Mockito.atLeastOnce()).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }
@@ -142,8 +143,9 @@ public class TestDbConnection {
     // Assert
     Assertions.assertEquals(0, pair.getValue0());
     Assertions.assertEquals("", pair.getValue1());
-    Mockito.verify(datasource, Mockito.times(1)).getConnection();
-    Mockito.verify(connection, Mockito.times(1)).close();
+    // The failure also starts the probe, which takes a connection of its own.
+    Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
+    Mockito.verify(connection, Mockito.atLeastOnce()).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }
@@ -196,8 +198,9 @@ public class TestDbConnection {
 
     // Assert
     Assertions.assertEquals("", permission);
-    Mockito.verify(datasource, Mockito.times(1)).getConnection();
-    Mockito.verify(connection, Mockito.times(1)).close();
+    // The failure also starts the probe, which takes a connection of its own.
+    Mockito.verify(datasource, Mockito.atLeastOnce()).getConnection();
+    Mockito.verify(connection, Mockito.atLeastOnce()).close();
     Mockito.verify(preparedStatement, Mockito.times(1)).close();
     Mockito.verify(resultSet, Mockito.times(0)).close();
   }
