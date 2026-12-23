@@ -8,6 +8,11 @@ import org.apache.kafka.common.Endpoint;
 import org.apache.kafka.common.acl.AclBinding;
 import org.apache.kafka.common.acl.AclBindingFilter;
 import org.apache.kafka.common.acl.AclOperation;
+import org.apache.kafka.common.errors.CoordinatorLoadInProgressException;
+import org.apache.kafka.common.errors.CoordinatorNotAvailableException;
+import org.apache.kafka.common.errors.LeaderNotAvailableException;
+import org.apache.kafka.common.internals.Topic;
+import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.resource.ResourceType;
 import org.apache.kafka.common.security.auth.KafkaPrincipal;
 import org.apache.kafka.server.authorizer.AclCreateResult;
@@ -45,6 +50,9 @@ import org.slf4j.LoggerFactory;
 public class HopsAclAuthorizer implements Authorizer {
   
   private static final Logger LOGGER = LoggerFactory.getLogger("kafka.authorizer.logger");
+  // Requests that clients send again on COORDINATOR_NOT_AVAILABLE. See authorize().
+  private static final Set<Short> COORDINATOR_REQUESTS = Set.of(ApiKeys.OFFSET_COMMIT.id, ApiKeys.OFFSET_DELETE.id,
+      ApiKeys.CONSUMER_GROUP_HEARTBEAT.id);
   //List of users that will be treated as superusers and will have access to
   //all the resources for all actions from all posts, defaults to no superusers.
   private Set<KafkaPrincipal> superUsers = new HashSet<>();
@@ -183,9 +191,21 @@ public class HopsAclAuthorizer implements Authorizer {
         .collect(Collectors.toList());
     }
 
-    return list.stream()
-        .map(a -> authorize(principalName, a))
-        .collect(Collectors.toList());
+    try {
+      return list.stream()
+          .map(a -> authorize(principalName, a))
+          .collect(Collectors.toList());
+    } catch (LeaderNotAvailableException e) {
+      // Clients try LEADER_NOT_AVAILABLE again on every request but these, where they expect the coordinator's.
+      // On COORDINATOR_NOT_AVAILABLE librdkafka looks the coordinator up and never asks for the offsets again.
+      if (requestContext.requestType() == ApiKeys.OFFSET_FETCH.id) {
+        throw new CoordinatorLoadInProgressException(e.getMessage());
+      }
+      if (COORDINATOR_REQUESTS.contains((short) requestContext.requestType())) {
+        throw new CoordinatorNotAvailableException(e.getMessage());
+      }
+      throw e;
+    }
   }
 
   public AuthorizationResult authorize(String principalName, Action action) {
@@ -207,6 +227,10 @@ public class HopsAclAuthorizer implements Authorizer {
       case TOPIC:
         if ("__consumer_offsets".equals(resourceName)) {
           return consumerOffsetsAccessAllowed ? AuthorizationResult.ALLOWED : AuthorizationResult.DENIED;
+        }
+        // No topic has such a name. Its lookup can fail on the column's character set, and never succeeds.
+        if (!Topic.isValid(resourceName)) {
+          return AuthorizationResult.DENIED;
         }
     
         return authorizeProjectUser(resourceName, principalName, operation);
@@ -252,6 +276,10 @@ public class HopsAclAuthorizer implements Authorizer {
     return false;
   }
 
+  /**
+   * Allows or denies on what the database says. When it cannot be asked, this throws an error that clients try
+   * again: they take a denial as final, and a producer then drops the rows in its queue.
+   */
   private AuthorizationResult authorizeProjectUser(String topicName, String principalName, AclOperation operation) {
     int tries = 2;
     while (tries > 0) {
@@ -278,12 +306,15 @@ public class HopsAclAuthorizer implements Authorizer {
         // A pool timeout means the database is unreachable, not that this attempt was
         // unlucky, so retrying only spends another full connectionTimeout on a
         // request-handler thread and doubles the stall the broker suffers during an outage.
-        // Every other ExecutionException keeps the retry, which is what covers a dropped
-        // connection or a transient driver error.
+        // Every other ExecutionException keeps the retry, which is what covers a transient
+        // driver error.
         if (isConnectionUnavailable(e)) {
-          LOGGER.error("Database unreachable while authorizing user '{}' to perform '{}' on topic '{}';"
-              + " denying without retry", principalName, operation.toString(), topicName, e.getCause());
-          return AuthorizationResult.DENIED;
+          // Logged by the lookups that asked the database: the others are as many as the clients' retries.
+          if (!(e.getCause() instanceof DbConnection.DatabaseAwayException)) {
+            LOGGER.error("Database unreachable while authorizing user '{}' to perform '{}' on topic '{}';"
+                + " the client is told to try again", principalName, operation.toString(), topicName, e.getCause());
+          }
+          break;
         }
         tries--;
         LOGGER.error("Failed to authorize user '{}' to perform '{}' on topic '{}', retries left: {}",
@@ -293,7 +324,7 @@ public class HopsAclAuthorizer implements Authorizer {
         return AuthorizationResult.DENIED;
       }
     }
-    return AuthorizationResult.DENIED;
+    throw new LeaderNotAvailableException("The database that holds the project members does not answer");
   }
 
   protected AuthorizationResult authorizePermission(AclOperation operation, String sharePermission) {

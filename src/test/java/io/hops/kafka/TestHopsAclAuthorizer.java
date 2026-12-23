@@ -4,6 +4,11 @@ import com.google.common.base.Ticker;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import org.apache.kafka.common.acl.AclOperation;
+import org.apache.kafka.common.errors.ApiException;
+import org.apache.kafka.common.errors.LeaderNotAvailableException;
+import org.apache.kafka.common.errors.RetriableException;
+import org.apache.kafka.common.protocol.ApiKeys;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.RequestContext;
 import org.apache.kafka.common.resource.PatternType;
 import org.apache.kafka.common.resource.ResourcePattern;
@@ -102,36 +107,32 @@ public class TestHopsAclAuthorizer {
 
     Action action = buildAction("describe", "TOPIC", "test");
 
-    // Act
-    AuthorizationResult authorizationResult = hopsAclAuthorizer.authorize("project__user", action);
-
     // Assert
-    Assertions.assertEquals(AuthorizationResult.DENIED, authorizationResult);
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     Mockito.verify(topicProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(0)).get(anyString());
     Mockito.verify(projectShareCache, Mockito.times(0)).get(any());
   }
 
   @Test
-  public void testAuthorizeDatabaseUnreachableDeniesWithoutRetry() throws UnknownHostException, ExecutionException {
+  public void testAuthorizeDatabaseUnreachableThrowsWithoutRetry() throws UnknownHostException, ExecutionException {
     // Arrange: a HikariCP pool timeout reaches the cache loader as SQLTransientConnectionException
     Mockito.when(topicProjectCache.get(anyString())).thenThrow(new ExecutionException(
         new SQLTransientConnectionException("Connection is not available, request timed out after 1000ms.")));
 
     Action action = buildAction("describe", "TOPIC", "test");
 
-    // Act
-    AuthorizationResult authorizationResult = hopsAclAuthorizer.authorize("project__user", action);
-
-    // Assert: denied on the first attempt, no second trip through the pool timeout
-    Assertions.assertEquals(AuthorizationResult.DENIED, authorizationResult);
+    // Assert: given up on the first attempt, no second trip through the pool timeout
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     Mockito.verify(topicProjectCache, Mockito.times(1)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(0)).get(anyString());
     Mockito.verify(projectShareCache, Mockito.times(0)).get(any());
   }
 
   @Test
-  public void testAuthorizeDatabaseUnreachableNestedCauseDeniesWithoutRetry()
+  public void testAuthorizeDatabaseUnreachableNestedCauseThrowsWithoutRetry()
       throws UnknownHostException, ExecutionException {
     // Arrange: the pool timeout may sit below another wrapper; the cause chain is walked
     Mockito.when(topicProjectCache.get(anyString())).thenThrow(new ExecutionException(
@@ -139,11 +140,9 @@ public class TestHopsAclAuthorizer {
 
     Action action = buildAction("describe", "TOPIC", "test");
 
-    // Act
-    AuthorizationResult authorizationResult = hopsAclAuthorizer.authorize("project__user", action);
-
     // Assert
-    Assertions.assertEquals(AuthorizationResult.DENIED, authorizationResult);
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     Mockito.verify(topicProjectCache, Mockito.times(1)).get(anyString());
   }
 
@@ -158,11 +157,11 @@ public class TestHopsAclAuthorizer {
     Action action = buildAction("describe", "TOPIC", "test");
 
     // Act
-    AuthorizationResult first = hopsAclAuthorizer.authorize("project__user", action);
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     AuthorizationResult second = hopsAclAuthorizer.authorize("project__user", action);
 
     // Assert: nothing is latched, the next request goes back to the database
-    Assertions.assertEquals(AuthorizationResult.DENIED, first);
     Assertions.assertEquals(AuthorizationResult.ALLOWED, second);
     Mockito.verify(topicProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(1)).get(anyString());
@@ -235,6 +234,36 @@ public class TestHopsAclAuthorizer {
     return authorizer;
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      "PRODUCE, LEADER_NOT_AVAILABLE",
+      "METADATA, LEADER_NOT_AVAILABLE",
+      "FETCH, LEADER_NOT_AVAILABLE",
+      "LIST_OFFSETS, LEADER_NOT_AVAILABLE",
+      "OFFSET_COMMIT, COORDINATOR_NOT_AVAILABLE",
+      "OFFSET_DELETE, COORDINATOR_NOT_AVAILABLE",
+      "OFFSET_FETCH, COORDINATOR_LOAD_IN_PROGRESS",
+      "CONSUMER_GROUP_HEARTBEAT, COORDINATOR_NOT_AVAILABLE"
+  })
+  public void testDatabaseUnreachableErrorOfRequest(ApiKeys request, Errors expected)
+      throws UnknownHostException, ExecutionException {
+    // Arrange
+    Mockito.when(topicProjectCache.get(anyString())).thenThrow(new ExecutionException(
+        new SQLTransientConnectionException("Connection is not available")));
+    RequestContext requestContext = Mockito.mock(RequestContext.class);
+    Mockito.when(requestContext.clientAddress()).thenReturn(InetAddress.getLocalHost());
+    Mockito.when(requestContext.principal()).thenReturn(new KafkaPrincipal("User", "project__user"));
+    Mockito.when(requestContext.requestType()).thenReturn((int) request.id);
+
+    // Act
+    ApiException error = Assertions.assertThrows(ApiException.class,
+        () -> hopsAclAuthorizer.authorize(requestContext, List.of(buildAction("describe", "TOPIC", "test"))));
+
+    // Assert: the code the client reads, by Kafka's own mapping
+    Assertions.assertEquals(expected, Errors.forException(error));
+    Assertions.assertInstanceOf(RetriableException.class, error);
+  }
+
   @Test
   public void testAuthorizeMissingPrincipal() throws UnknownHostException, ExecutionException {
     // Arrange
@@ -261,11 +290,9 @@ public class TestHopsAclAuthorizer {
 
     Action action = buildAction("describe", "TOPIC", "test");
 
-    // Act
-    AuthorizationResult authorizationResult = hopsAclAuthorizer.authorize("project__user", action);
-
     // Assert
-    Assertions.assertEquals(AuthorizationResult.DENIED, authorizationResult);
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     Mockito.verify(topicProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(projectShareCache, Mockito.times(0)).get(any());
@@ -299,11 +326,9 @@ public class TestHopsAclAuthorizer {
 
     Action action = buildAction("describe", "TOPIC", "test");
 
-    // Act
-    AuthorizationResult authorizationResult = hopsAclAuthorizer.authorize("project__user", action);
-
     // Assert
-    Assertions.assertEquals(AuthorizationResult.DENIED, authorizationResult);
+    Assertions.assertThrows(LeaderNotAvailableException.class,
+        () -> hopsAclAuthorizer.authorize("project__user", action));
     Mockito.verify(topicProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(userProjectCache, Mockito.times(2)).get(anyString());
     Mockito.verify(projectShareCache, Mockito.times(2)).get(any());
