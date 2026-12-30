@@ -267,7 +267,11 @@ public class HopsAclAuthorizer implements Authorizer {
         if (topicProjectId == userProjectId) {
           // Working on the same project
           LOGGER.debug("Topic: '{}' on the same project", topicName);
-          return authorizeOperation(operation, userRole);
+          // Only a super user writes file events.
+          return authorizeOperation(operation, isFileEventsTopic(topicName) ? Consts.DATA_SCIENTIST : userRole);
+        } else if (isFileEventsTopic(topicName)) {
+          // They name files in all of the project's datasets, whatever is shared.
+          return AuthorizationResult.DENIED;
         } else {
           // Working on the shared project
           LOGGER.debug("Topic: '{}' on shared project", topicName);
@@ -305,6 +309,10 @@ public class HopsAclAuthorizer implements Authorizer {
       default:
         return AuthorizationResult.DENIED;
     }
+  }
+
+  private static boolean isFileEventsTopic(String topicName) {
+    return topicName.endsWith(Consts.FILE_EVENTS_TOPIC_SUFFIX);
   }
 
   protected AuthorizationResult authorizeOperation(AclOperation operation, String userRole) {

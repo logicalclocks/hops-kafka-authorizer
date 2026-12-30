@@ -12,6 +12,10 @@ public final class Consts {
 
   public static final String ANONYMOUS = "ANONYMOUS";
 
+  // Ends the name of the topic that Hopsworks publishes a project's file events to. Hopsworks keeps other topics from
+  // taking such a name.
+  public static final String FILE_EVENTS_TOPIC_SUFFIX = "_file_events";
+
   //User roles
   public static final String DATA_OWNER = "Data owner";
   public static final String DATA_SCIENTIST = "Data scientist";
