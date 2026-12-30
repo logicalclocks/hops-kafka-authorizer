@@ -228,6 +228,44 @@ public class TestHopsAclAuthorizer {
     Assertions.assertEquals(AuthorizationResult.DENIED, authorizer.authorize("p1__user", read));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      // topic, project of the user, role, operation, expected
+      "p1_file_events, 119, Data owner, read, ALLOWED",
+      "p1_file_events, 119, Data scientist, read, ALLOWED",
+      "p1_file_events, 119, Data scientist, describe, ALLOWED",
+      "p1_file_events, 119, Data owner, write, DENIED",
+      "p1_file_events, 119, Data owner, create, DENIED",
+      "p1_file_events, 119, Data owner, delete, DENIED",
+      // a project that the feature store is shared with
+      "p1_file_events, 120, Data owner, read, DENIED",
+      "p1_file_events, 120, Data owner, describe, DENIED",
+      "p1_other, 119, Data owner, write, ALLOWED",
+      "p1_other, 120, Data owner, read, ALLOWED",
+  })
+  public void testFileEventsTopic(String topic, int userProject, String role, String operation,
+      AuthorizationResult expected) throws ExecutionException {
+    // Arrange
+    Mockito.when(topicProjectCache.get(topic)).thenReturn(119);
+    Mockito.when(userProjectCache.get(anyString())).thenReturn(new Pair<>(userProject, role));
+    Mockito.when(projectShareCache.get(any())).thenReturn(Consts.READ_ONLY);
+
+    // Act + Assert
+    Assertions.assertEquals(expected,
+        hopsAclAuthorizer.authorize("project__user", buildAction(operation, "TOPIC", topic)));
+  }
+
+  @Test
+  public void testFileEventsTopicFormerMember() throws ExecutionException {
+    // Arrange
+    Mockito.when(topicProjectCache.get(anyString())).thenReturn(119);
+    Mockito.when(userProjectCache.get(anyString())).thenThrow(new CacheLoader.InvalidCacheLoadException(""));
+
+    // Act + Assert
+    Assertions.assertEquals(AuthorizationResult.DENIED,
+        hopsAclAuthorizer.authorize("project__user", buildAction("read", "TOPIC", "p1_file_events")));
+  }
+
   // The caches configure() builds, over the mocked database, expiring after 10 s of the given clock
   private HopsAclAuthorizer authorizerWithRealCaches(ManualTicker ticker) {
     HopsAclAuthorizer authorizer = new HopsAclAuthorizer(null, null, null, dbConnection);
